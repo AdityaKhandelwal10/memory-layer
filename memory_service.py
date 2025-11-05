@@ -1,11 +1,22 @@
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, BackgroundTasks
 from typing import List, Optional
 import chromadb
 import ollama
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
+
+# Direct imports from local modules
+from models import MessagePair
+
+# Optional Redis client - working memory layer
+try:
+    from clients import redis_client
+    REDIS_AVAILABLE = True
+except Exception as e:
+    print(f"Redis not available: {e}")
+    redis_client = None
+    REDIS_AVAILABLE = False
 
 # Initialize FastAPI app
 app = FastAPI(title="Chatbot Memory Service")
@@ -20,26 +31,6 @@ memories_collection = chroma_client.get_or_create_collection(
     metadata={"hnsw:space": "cosine"}  # Use cosine similarity for retrieval
 )
 
-# Pydantic models for API requests/responses
-class MessagePair(BaseModel):
-    user_message: str
-    bot_response: str
-    user_id: str
-    timestamp: Optional[str] = None
-
-class RetrieveRequest(BaseModel):
-    user_id: str
-    current_message: str
-    top_k: int = 5  # How many memories to retrieve
-
-class Memory(BaseModel):
-    content: str
-    timestamp: str
-    relevance_score: float
-
-class RetrieveResponse(BaseModel):
-    memories: List[Memory]
-    memory_context: str  # Formatted string to add to bot context
 
 
 def extract_memories_from_exchange(user_msg: str, bot_msg: str, user_id: str) -> List[str]:
@@ -76,7 +67,7 @@ Extracted memories (JSON array only, no other text):"""
     try:
         # Call Ollama with your local model
         response = ollama.generate(
-            model='gemma3:latest',  # Change to 'gemma2:2b' if you prefer
+            model=os.getenv('OLLAMA_MODEL', "gemma3"),
             prompt=extraction_prompt
         )
         
@@ -121,71 +112,75 @@ def get_embedding(text: str) -> List[float]:
         raise HTTPException(status_code=500, detail="Failed to generate embedding")
 
 
-@app.post("/store_memory")
-async def store_memory(message_pair: MessagePair):
+def extract_and_store_memories(user_id: str, user_msg: str, bot_msg: str, timestamp: str):
     """
-    API endpoint that Botpress calls after each conversation turn.
-    Extracts and stores important memories from the exchange.
+    Background task: Extract memories from conversation and store to ChromaDB.
+    Runs asynchronously without blocking the conversation response.
     """
+    try:
+        # Extract memories using LLM
+        memories = extract_memories_from_exchange(user_msg, bot_msg, user_id)
+        
+        if not memories:
+            print(f"No memories extracted for user {user_id}")
+            return
+        
+        # Store each memory in ChromaDB
+        for idx, memory in enumerate(memories):
+            memory_id = f"{user_id}_{timestamp}_{idx}"
+            embedding = get_embedding(memory)
+            
+            memories_collection.add(
+                embeddings=[embedding],
+                documents=[memory],
+                metadatas=[{
+                    "user_id": user_id,
+                    "timestamp": timestamp,
+                    "user_message": user_msg[:200],
+                }],
+                ids=[memory_id]
+            )
+        
+        print(f"Stored {len(memories)} memories for user {user_id}")
     
-    # Use current timestamp if not provided
+    except Exception as e:
+        print(f"Background memory extraction failed: {e}")
+        # Non-critical - don't crash the app
+
+
+@app.post("/conversation")
+async def store_conversation(message_pair: MessagePair, background_tasks: BackgroundTasks):
+    """
+    Core semantic memory endpoint.
+    Extracts and stores long-term semantic facts to ChromaDB in background.
+    """
     timestamp = message_pair.timestamp or datetime.now().isoformat()
     
-    # Extract memories using LLM
-    memories = extract_memories_from_exchange(
+    background_tasks.add_task(
+        extract_and_store_memories,
+        message_pair.user_id,
         message_pair.user_message,
         message_pair.bot_response,
-        message_pair.user_id
+        timestamp
     )
     
-    if not memories:
-        return {"status": "success", "memories_stored": 0, "message": "No significant memories extracted"}
-    
-    # Store each memory in ChromaDB
-    for idx, memory in enumerate(memories):
-        # Create a unique ID for this memory
-        memory_id = f"{message_pair.user_id}_{timestamp}_{idx}"
-        
-        # Get embedding for the memory
-        embedding = get_embedding(memory)
-        
-        # Store in ChromaDB
-        memories_collection.add(
-            embeddings=[embedding],
-            documents=[memory],
-            metadatas=[{
-                "user_id": message_pair.user_id,
-                "timestamp": timestamp,
-                "user_message": message_pair.user_message[:200],  # Store snippet for reference
-            }],
-            ids=[memory_id]
-        )
-    
-    return {
-        "status": "success",
-        "memories_stored": len(memories),
-        "memories": memories
-    }
+    return {"status": "success", "extraction": "queued"}
 
 
-@app.post("/retrieve_memories", response_model=RetrieveResponse)
-async def retrieve_memories(request: RetrieveRequest):
+@app.get("/semantic_memories/{user_id}")
+async def get_semantic_memories(user_id: str, query: str, top_k: int = 5):
     """
-    API endpoint that Botpress calls before generating a response.
-    Retrieves relevant memories for the user based on their current message.
+    Retrieve relevant semantic memories for user based on query.
+    Uses vector similarity search in ChromaDB.
     """
+    query_embedding = get_embedding(query)
     
-    # Get embedding for the current message
-    query_embedding = get_embedding(request.current_message)
-    
-    # Search ChromaDB for relevant memories for this user
     results = memories_collection.query(
         query_embeddings=[query_embedding],
-        n_results=request.top_k,
-        where={"user_id": request.user_id}  # Only get memories for this specific user
+        n_results=top_k,
+        where={"user_id": user_id}
     )
     
-    # Format results
     memories = []
     if results['documents'] and results['documents'][0]:
         for doc, metadata, distance in zip(
@@ -193,27 +188,62 @@ async def retrieve_memories(request: RetrieveRequest):
             results['metadatas'][0],
             results['distances'][0]
         ):
-            # Convert distance to relevance score (lower distance = higher relevance)
             relevance_score = 1.0 - distance
-            
-            memories.append(Memory(
-                content=doc,
-                timestamp=metadata['timestamp'],
-                relevance_score=round(relevance_score, 3)
-            ))
+            memories.append({
+                "content": doc,
+                "timestamp": metadata['timestamp'],
+                "relevance_score": round(relevance_score, 3)
+            })
     
-    # Create formatted context string for the bot
-    if memories:
-        memory_context = "Here's what I remember about you:\n\n"
-        for mem in memories:
-            memory_context += f"- {mem.content}\n"
-    else:
-        memory_context = ""
+    return {"user_id": user_id, "memories": memories}
+
+
+# === OPTIONAL WORKING MEMORY LAYER ===
+
+@app.post("/working_memory/store")
+async def store_working_memory(message_pair: MessagePair):
+    """
+    Optional: Store conversation to Redis working memory.
+    Maintains last 10 messages with 1-hour TTL.
+    """
+    if not REDIS_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Working memory layer not configured")
     
-    return RetrieveResponse(
-        memories=memories,
-        memory_context=memory_context
-    )
+    timestamp = message_pair.timestamp or datetime.now().isoformat()
+    session_key = f"session:{message_pair.user_id}"
+    
+    message_data = {
+        "user": message_pair.user_message,
+        "bot": message_pair.bot_response,
+        "timestamp": timestamp
+    }
+    
+    try:
+        redis_client.rpush(session_key, json.dumps(message_data))
+        redis_client.ltrim(session_key, -10, -1)
+        redis_client.expire(session_key, timedelta(hours=1))
+        return {"status": "success"}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Redis error: {e}")
+
+
+@app.get("/working_memory/{user_id}")
+async def get_working_memory(user_id: str):
+    """
+    Optional: Retrieve conversation history from Redis.
+    Returns last 10 messages for the session.
+    """
+    if not REDIS_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Working memory layer not configured")
+    
+    session_key = f"session:{user_id}"
+    
+    try:
+        raw_messages = redis_client.lrange(session_key, 0, -1)
+        messages = [json.loads(m) for m in raw_messages]
+        return {"user_id": user_id, "messages": messages}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Redis error: {e}")
 
 
 @app.get("/user_memories/{user_id}")
@@ -246,11 +276,17 @@ async def get_all_user_memories(user_id: str, limit: int = 50):
         "memories": memories
     }
 
-
 @app.get("/health")
 async def health_check():
-    """Simple health check endpoint"""
-    return {"status": "healthy", "service": "memory"}
+    """Health check showing available memory layers"""
+    return {
+        "status": "healthy",
+        "service": "memory",
+        "layers": {
+            "semantic_memory": "available",
+            "working_memory": "available" if REDIS_AVAILABLE else "unavailable"
+        }
+    }
 
 
 if __name__ == "__main__":

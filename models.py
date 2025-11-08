@@ -9,16 +9,19 @@ class MessagePair(BaseModel):
     user_id: str
     timestamp: Optional[str] = None
 
+
 class RetrieveRequest(BaseModel):
     user_id: str
     current_message: str
-    top_k: int = 5  
+    top_k: int = 5
+
 
 class Memory(BaseModel):
     content: str
     timestamp: str
     relevance_score: float
 
+
 class RetrieveResponse(BaseModel):
     memories: List[Memory]
-    memory_context: str  
+    memory_context: str

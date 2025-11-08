@@ -1,7 +1,3 @@
-
-
-
-
 extraction_prompt = f"""You are a precision memory extraction system for customer support. Analyze this conversation and extract ONLY explicitly stated, actionable facts for future interactions.
 
 EXTRACTION PRIORITIES (in order):

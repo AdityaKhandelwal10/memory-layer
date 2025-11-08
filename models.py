@@ -12,7 +12,7 @@ class MessagePair(BaseModel):
 class RetrieveRequest(BaseModel):
     user_id: str
     current_message: str
-    top_k: int = 5  # How many memories to retrieve
+    top_k: int = 5  
 
 class Memory(BaseModel):
     content: str
@@ -21,4 +21,4 @@ class Memory(BaseModel):
 
 class RetrieveResponse(BaseModel):
     memories: List[Memory]
-    memory_context: str  # Formatted string to add to bot context
+    memory_context: str  

@@ -8,6 +8,7 @@ import os
 
 # Direct imports from local modules
 from models import MessagePair
+from prompts import extraction_prompt
 
 # Optional Redis client - working memory layer
 try:
@@ -40,35 +41,13 @@ def extract_memories_from_exchange(user_msg: str, bot_msg: str, user_id: str) ->
     This is the core of our memory extraction. We ask the LLM to identify facts
     worth remembering for future conversations.
     """
-    
-    extraction_prompt = f"""You are a memory extraction system. Given a conversation exchange, extract important facts worth remembering for future conversations with this user.
 
-Focus on:
-- User preferences, likes, and dislikes
-- Problems or challenges the user is facing
-- Solutions or advice that was helpful or unhelpful
-- Personal information the user shared (goals, context, situation)
-- Questions the user asked that might come up again
-
-Do NOT extract:
-- Generic pleasantries or greetings
-- Information that's only relevant to this specific moment
-- Bot's generic responses
-
-Format your output as a JSON array of memory strings, each being a concise, factual statement.
-Example: ["User prefers email communication over phone calls", "User is working on a Python project with API integration issues"]
-
-Conversation:
-User: {user_msg}
-Bot: {bot_msg}
-
-Extracted memories (JSON array only, no other text):"""
 
     try:
         # Call Ollama with your local model
         response = ollama.generate(
             model=os.getenv('OLLAMA_MODEL', "gemma3"),
-            prompt=extraction_prompt
+            prompt=extraction_prompt.format(user_msg=user_msg, bot_msg=bot_msg)
         )
         
         # Parse the response - the LLM should return a JSON array
